@@ -1,0 +1,125 @@
+# .gitlab-ci.yml
+image:
+  name: hashicorp/terraform:1.8.5
+  entrypoint: [""]
+
+stages:
+  - validate
+  - plan
+  - apply
+
+variables:
+  TF_ROOT: "Task2Advanced"
+  TF_INPUT: "false"
+  TF_IN_AUTOMATION: "true"
+
+  # Имя файла плана (если захочешь сохранять артефакты)
+  TF_PLAN_FILE: "tfplan.binary"
+
+  # Регион для backend'а (можно переопределить в GitLab Variables)
+  TF_STATE_REGION: "ru-central1"
+
+# Общая подготовка: просто переходим в каталог с Terraform-кодом
+.before_terraform:
+  before_script:
+    - cd "$TF_ROOT"
+
+# ---------- VALIDATE ----------
+
+validate:
+  stage: validate
+  extends: .before_terraform
+  script:
+    # валидируем на dev (как эталон) без подключения backend'а
+    - terraform -chdir="envs/dev" init -backend=false
+    - terraform -chdir="envs/dev" fmt -check
+    - terraform -chdir="envs/dev" validate
+  rules:
+    # Запускать на MR и на main
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+# ---------- PLAN (dev / stage / prod) ----------
+
+.plan_template:
+  stage: plan
+  extends: .before_terraform
+  script:
+    - echo "Planning for environment=${TF_ENV}"
+    - terraform -chdir="envs/${TF_ENV}" init \
+        -backend-config="bucket=${TF_STATE_BUCKET}" \
+        -backend-config="region=${TF_STATE_REGION}" \
+        -backend-config="key=envs/${TF_ENV}/terraform.tfstate"
+    - terraform -chdir="envs/${TF_ENV}" plan -var-file="terraform.tfvars"
+  rules:
+    # Планы считаем только для main + MR (если нужно — сузишь)
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+plan_dev:
+  extends: .plan_template
+  variables:
+    TF_ENV: "dev"
+  environment:
+    name: dev
+
+plan_stage:
+  extends: .plan_template
+  variables:
+    TF_ENV: "stage"
+  # только main (stage не нужен на MR)
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  environment:
+    name: stage
+
+plan_prod:
+  extends: .plan_template
+  variables:
+    TF_ENV: "prod"
+  # только main, чтобы не гонять prod-план где попало
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  environment:
+    name: prod
+
+# ---------- APPLY (dev / stage / prod) ----------
+
+.apply_template:
+  stage: apply
+  extends: .before_terraform
+  script:
+    - echo "Applying for environment=${TF_ENV}"
+    - terraform -chdir="envs/${TF_ENV}" init \
+        -backend-config="bucket=${TF_STATE_BUCKET}" \
+        -backend-config="region=${TF_STATE_REGION}" \
+        -backend-config="key=envs/${TF_ENV}/terraform.tfstate"
+    - terraform -chdir="envs/${TF_ENV}" apply -auto-approve -var-file="terraform.tfvars"
+  when: manual          # запуск только по кнопке
+  allow_failure: false  # падение apply = красный пайплайн
+  rules:
+    # Применяем только из main
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+apply_dev:
+  extends: .apply_template
+  variables:
+    TF_ENV: "dev"
+  environment:
+    name: dev
+
+apply_stage:
+  extends: .apply_template
+  variables:
+    TF_ENV: "stage"
+  environment:
+    name: stage
+
+apply_prod:
+  extends: .apply_template
+  variables:
+    TF_ENV: "prod"
+  environment:
+    name: prod
+    # Можно сделать prod защищённым environment-ом
+    # и требовать approvals через GitLab Protected environments
